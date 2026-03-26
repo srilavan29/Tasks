@@ -1,0 +1,510 @@
+
+
+=== FILE: backend/.env ===
+
+PORT=5000
+MONGO_URI=mongodb://127.0.0.1:27017/tasktracker
+NODE_ENV=development
+JWT_SECRET=supersecretjwtkey12345
+
+
+=== FILE: backend/config/db.js ===
+
+import mongoose from 'mongoose';
+
+const connectDB = async () => {
+  try {
+    const conn = await mongoose.connect(process.env.MONGO_URI);
+    console.log(`MongoDB Connected: ${conn.connection.host}`);
+  } catch (error) {
+    console.error(`Error: ${error.message}`);
+    process.exit(1);
+  }
+};
+
+export default connectDB;
+
+
+=== FILE: backend/controllers/authController.js ===
+
+import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
+import asyncHandler from 'express-async-handler';
+import User from '../models/UserModel.js';
+
+// Generate JWT
+const generateToken = (id) => {
+  return jwt.sign({ id }, process.env.JWT_SECRET, {
+    expiresIn: '30d',
+  });
+};
+
+// @desc    Register new user
+// @route   POST /api/auth/register
+// @access  Public
+export const registerUser = asyncHandler(async (req, res) => {
+  const { name, email, password } = req.body;
+
+  if (!name || !email || !password) {
+    res.status(400);
+    throw new Error('Please add all fields');
+  }
+
+  // Check if user exists
+  const userExists = await User.findOne({ email });
+
+  if (userExists) {
+    res.status(400);
+    throw new Error('User already exists');
+  }
+
+  // Create user
+  const user = await User.create({
+    name,
+    email,
+    password, // Hash is done in the model pre-save
+  });
+
+  if (user) {
+    res.status(201).json({
+      _id: user.id,
+      name: user.name,
+      email: user.email,
+      token: generateToken(user._id),
+    });
+  } else {
+    res.status(400);
+    throw new Error('Invalid user data');
+  }
+});
+
+// @desc    Authenticate a user
+// @route   POST /api/auth/login
+// @access  Public
+export const loginUser = asyncHandler(async (req, res) => {
+  const { email, password } = req.body;
+
+  if (!email || !password) {
+    res.status(400);
+    throw new Error('Please add email and password');
+  }
+
+  // Check for user email
+  const user = await User.findOne({ email });
+
+  if (user && (await user.matchPassword(password))) {
+    res.json({
+      _id: user.id,
+      name: user.name,
+      email: user.email,
+      token: generateToken(user._id),
+    });
+  } else {
+    res.status(400);
+    throw new Error('Invalid credentials');
+  }
+});
+
+// @desc    Get user data
+// @route   GET /api/auth/me
+// @access  Private
+export const getMe = asyncHandler(async (req, res) => {
+  res.status(200).json(req.user);
+});
+
+
+=== FILE: backend/controllers/taskController.js ===
+
+import asyncHandler from 'express-async-handler';
+import Task from '../models/TaskModel.js';
+
+// @desc    Get tasks (with filtering, sorting, pagination)
+// @route   GET /api/tasks
+// @access  Private
+export const getTasks = asyncHandler(async (req, res) => {
+  const { status, priority, search, sort, page = 1, limit = 10 } = req.query;
+
+  const query = { user: req.user.id };
+
+  if (status) query.status = status;
+  if (priority) query.priority = priority;
+  if (search) {
+    query.title = { $regex: search, $options: 'i' };
+  }
+
+  let sortCriteria = { createdAt: -1 }; // default sort
+  if (sort === 'dueDate') {
+    sortCriteria = { dueDate: 1 };
+  } else if (sort === 'priority') {
+    sortCriteria = { priority: -1 };
+  }
+
+  const skip = (page - 1) * limit;
+
+  const tasks = await Task.find(query)
+    .sort(sortCriteria)
+    .skip(skip)
+    .limit(parseInt(limit));
+
+  const total = await Task.countDocuments(query);
+
+  res.status(200).json({
+    tasks,
+    total,
+    page: parseInt(page),
+    pages: Math.ceil(total / limit),
+  });
+});
+
+// @desc    Get task by ID
+// @route   GET /api/tasks/:id
+// @access  Private
+export const getTaskById = asyncHandler(async (req, res) => {
+  const task = await Task.findById(req.params.id);
+
+  if (!task) {
+    res.status(404);
+    throw new Error('Task not found');
+  }
+
+  if (task.user.toString() !== req.user.id) {
+    res.status(401);
+    throw new Error('User not authorized');
+  }
+
+  res.status(200).json(task);
+});
+
+// @desc    Create a task
+// @route   POST /api/tasks
+// @access  Private
+export const createTask = asyncHandler(async (req, res) => {
+  const { title, description, status, priority, dueDate } = req.body;
+
+  if (!title || !description) {
+    res.status(400);
+    throw new Error('Please add title and description');
+  }
+
+  const task = await Task.create({
+    user: req.user.id,
+    title,
+    description,
+    status,
+    priority,
+    dueDate,
+  });
+
+  res.status(201).json(task);
+});
+
+// @desc    Update a task
+// @route   PUT /api/tasks/:id
+// @access  Private
+export const updateTask = asyncHandler(async (req, res) => {
+  const task = await Task.findById(req.params.id);
+
+  if (!task) {
+    res.status(404);
+    throw new Error('Task not found');
+  }
+
+  if (task.user.toString() !== req.user.id) {
+    res.status(401);
+    throw new Error('User not authorized');
+  }
+
+  const updatedTask = await Task.findByIdAndUpdate(req.params.id, req.body, {
+    new: true,
+  });
+
+  res.status(200).json(updatedTask);
+});
+
+// @desc    Delete a task
+// @route   DELETE /api/tasks/:id
+// @access  Private
+export const deleteTask = asyncHandler(async (req, res) => {
+  const task = await Task.findById(req.params.id);
+
+  if (!task) {
+    res.status(404);
+    throw new Error('Task not found');
+  }
+
+  if (task.user.toString() !== req.user.id) {
+    res.status(401);
+    throw new Error('User not authorized');
+  }
+
+  await task.deleteOne();
+
+  res.status(200).json({ id: req.params.id });
+});
+
+// @desc    Get Task Stats
+// @route   GET /api/tasks/stats/summary
+// @access  Private
+export const getTaskStats = asyncHandler(async (req, res) => {
+  const total = await Task.countDocuments({ user: req.user.id });
+  const completed = await Task.countDocuments({ user: req.user.id, status: 'Done' });
+  const pending = await Task.countDocuments({ user: req.user.id, status: { $ne: 'Done' } });
+
+  const completionPercentage = total === 0 ? 0 : Math.round((completed / total) * 100);
+
+  res.status(200).json({
+    total,
+    completed,
+    pending,
+    completionPercentage
+  });
+});
+
+
+=== FILE: backend/middleware/authMiddleware.js ===
+
+import jwt from 'jsonwebtoken';
+import asyncHandler from 'express-async-handler';
+import User from '../models/UserModel.js';
+
+export const protect = asyncHandler(async (req, res, next) => {
+  let token;
+
+  if (
+    req.headers.authorization &&
+    req.headers.authorization.startsWith('Bearer')
+  ) {
+    try {
+      // Get token from header
+      token = req.headers.authorization.split(' ')[1];
+
+      // Verify token
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+      // Get user from the token
+      req.user = await User.findById(decoded.id).select('-password');
+
+      next();
+    } catch (error) {
+      console.error(error);
+      res.status(401);
+      throw new Error('Not authorized, token failed');
+    }
+  }
+
+  if (!token) {
+    res.status(401);
+    throw new Error('Not authorized, no token');
+  }
+});
+
+
+=== FILE: backend/middleware/errorMiddleware.js ===
+
+export const errorHandler = (err, req, res, next) => {
+  const statusCode = res.statusCode ? res.statusCode : 500;
+
+  res.status(statusCode);
+
+  res.json({
+    message: err.message,
+    stack: process.env.NODE_ENV === 'production' ? null : err.stack,
+  });
+};
+
+
+=== FILE: backend/models/TaskModel.js ===
+
+import mongoose from 'mongoose';
+
+const taskSchema = mongoose.Schema(
+  {
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      required: true,
+      ref: 'User',
+      index: true,
+    },
+    title: {
+      type: String,
+      required: [true, 'Please add a title'],
+      trim: true,
+      index: true,
+    },
+    description: {
+      type: String,
+      required: [true, 'Please add a description'],
+    },
+    status: {
+      type: String,
+      enum: ['Todo', 'In Progress', 'Done'],
+      default: 'Todo',
+      index: true,
+    },
+    priority: {
+      type: String,
+      enum: ['Low', 'Medium', 'High'],
+      default: 'Medium',
+      index: true,
+    },
+    dueDate: {
+      type: Date,
+      index: true,
+    },
+  },
+  {
+    timestamps: true,
+  }
+);
+
+const Task = mongoose.model('Task', taskSchema);
+
+export default Task;
+
+
+=== FILE: backend/models/UserModel.js ===
+
+import mongoose from 'mongoose';
+import bcrypt from 'bcryptjs';
+
+const userSchema = mongoose.Schema(
+  {
+    name: {
+      type: String,
+      required: [true, 'Please add a name'],
+    },
+    email: {
+      type: String,
+      required: [true, 'Please add an email'],
+      unique: true,
+      match: [
+        /^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/,
+        'Please add a valid email',
+      ],
+    },
+    password: {
+      type: String,
+      required: [true, 'Please add a password'],
+      minlength: 6,
+    },
+  },
+  {
+    timestamps: true,
+  }
+);
+
+// Hash password before saving
+userSchema.pre('save', async function (next) {
+  if (!this.isModified('password')) {
+    next();
+  }
+  const salt = await bcrypt.genSalt(10);
+  this.password = await bcrypt.hash(this.password, salt);
+});
+
+// Match user entered password to hashed password in database
+userSchema.methods.matchPassword = async function (enteredPassword) {
+  return await bcrypt.compare(enteredPassword, this.password);
+};
+
+const User = mongoose.model('User', userSchema);
+
+export default User;
+
+
+=== FILE: backend/package.json ===
+
+{
+  "name": "backend",
+  "version": "1.0.0",
+  "description": "Task Tracker Backend",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-async-handler": "^1.2.0",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.3.2"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.0"
+  }
+}
+
+
+=== FILE: backend/routes/authRoutes.js ===
+
+import express from 'express';
+import { registerUser, loginUser, getMe } from '../controllers/authController.js';
+import { protect } from '../middleware/authMiddleware.js';
+
+const router = express.Router();
+
+router.post('/register', registerUser);
+router.post('/login', loginUser);
+router.get('/me', protect, getMe);
+
+export default router;
+
+
+=== FILE: backend/routes/taskRoutes.js ===
+
+import express from 'express';
+import {
+  getTasks,
+  getTaskById,
+  createTask,
+  updateTask,
+  deleteTask,
+  getTaskStats,
+} from '../controllers/taskController.js';
+import { protect } from '../middleware/authMiddleware.js';
+
+const router = express.Router();
+
+router.use(protect);
+
+router.route('/').get(getTasks).post(createTask);
+router.route('/stats/summary').get(getTaskStats);
+router.route('/:id').get(getTaskById).put(updateTask).delete(deleteTask);
+
+export default router;
+
+
+=== FILE: backend/server.js ===
+
+import express from 'express';
+import dotenv from 'dotenv';
+import cors from 'cors';
+import connectDB from './config/db.js';
+import { errorHandler } from './middleware/errorMiddleware.js';
+import authRoutes from './routes/authRoutes.js';
+import taskRoutes from './routes/taskRoutes.js';
+
+dotenv.config();
+
+connectDB();
+
+const app = express();
+
+app.use(cors());
+app.use(express.json());
+app.use(express.urlencoded({ extended: false }));
+
+// Routes
+app.use('/api/auth', authRoutes);
+app.use('/api/tasks', taskRoutes);
+
+// Error Middleware
+app.use(errorHandler);
+
+const PORT = process.env.PORT || 5000;
+
+app.listen(PORT, () => console.log(`Server started on port ${PORT}`));
